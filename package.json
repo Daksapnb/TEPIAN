@@ -1,0 +1,10 @@
+{
+  "name": "sempadan-sungai-bogor",
+  "version": "1.0.0",
+  "description": "WebGIS Analisis Sempadan Sungai Kota Bogor dengan konektivitas API BIG, Overpass OSM, BNPB inaRISK, dan BMKG",
+  "type": "module",
+  "scripts": {
+    "start": "node server.mjs",
+    "test": "node test_eval.mjs"
+  }
+}
