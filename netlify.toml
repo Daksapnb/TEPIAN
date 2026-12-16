@@ -6,7 +6,14 @@
 [functions]
   node_bundler = "esbuild"
 
+# Routing API ke Netlify Functions
 [[redirects]]
   from = "/api/*"
   to = "/.netlify/functions/api/:splat"
+  status = 200
+
+# Routing halaman WebGIS ke index.html
+[[redirects]]
+  from = "/*"
+  to = "/index.html"
   status = 200
