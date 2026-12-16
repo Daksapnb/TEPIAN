@@ -69,27 +69,36 @@ async function fetchTimeout(url, options = {}, ms = 8000) {
   }
 }
 
-// Membaca file cache statis dari repository.
+// =====================================================
+// CACHE READER
+// GitHub Raw menjadi sumber utama.
+// Netlify menjadi sumber cadangan.
+// =====================================================
+
 async function readCache(event, filename) {
-  // Netlify menyediakan URL situs melalui environment variable.
-  // rawUrl dan header host dipakai sebagai fallback.
+  const encodedName = encodeURIComponent(filename);
+
+  const cacheUrls = [
+    `https://raw.githubusercontent.com/Daksapnb/TEPIAN/main/cache/${encodedName}`,
+    `https://tepian.netlify.app/cache/${encodedName}`
+  ];
+
   const origins = [
     process.env.URL,
     process.env.DEPLOY_PRIME_URL
   ];
 
   try {
-    if (event.rawUrl) {
+    if (event?.rawUrl) {
       origins.push(new URL(event.rawUrl).origin);
     }
   } catch {}
 
-  const requestHeaders = event.headers || {};
-  const forwardedHost =
-    requestHeaders['x-forwarded-host'] ||
-    requestHeaders['X-Forwarded-Host'];
+  const requestHeaders = event?.headers || {};
 
-  const host = forwardedHost ||
+  const host =
+    requestHeaders['x-forwarded-host'] ||
+    requestHeaders['X-Forwarded-Host'] ||
     requestHeaders.host ||
     requestHeaders.Host;
 
@@ -98,54 +107,99 @@ async function readCache(event, filename) {
     requestHeaders['X-Forwarded-Proto'] ||
     'https';
 
-  if (host) origins.push(`${protocol}://${host}`);
+  if (host) {
+    origins.push(`${protocol}://${host}`);
+  }
 
-  const uniqueOrigins = [...new Set(
-    origins
-      .filter(Boolean)
-      .map(value => String(value).replace(/\/$/, ''))
-  )];
+  for (const origin of [...new Set(origins.filter(Boolean))]) {
+    const base = String(origin).replace(/\/+$/, '');
+    cacheUrls.push(`${base}/cache/${encodedName}`);
+  }
 
-  for (const origin of uniqueOrigins) {
+  // Coba seluruh sumber cache secara berurutan.
+  for (const cacheUrl of [...new Set(cacheUrls)]) {
     try {
-      const cacheUrl =
-        `${origin}/cache/${encodeURIComponent(filename)}`;
-
       const res = await fetchTimeout(cacheUrl, {
+        method: 'GET',
         headers: {
           'Accept': 'application/json',
           'Cache-Control': 'no-cache'
         },
         cache: 'no-store'
-      }, 12000);
+      }, 15000);
 
-      if (!res.ok) continue;
+      if (!res.ok) {
+        console.warn(
+          `Cache tidak tersedia (${res.status}): ${cacheUrl}`
+        );
+        continue;
+      }
 
       const parsed = await res.json();
 
-      // Format cache TEPIAN: { savedAt, meta, data }
-      if (
-        parsed &&
-        typeof parsed === 'object' &&
-        Object.prototype.hasOwnProperty.call(parsed, 'data')
-      ) {
-        return {
-          data: parsed.data,
-          meta: parsed.meta || {},
-          savedAt: Number(parsed.savedAt) || 0
-        };
+      if (!parsed || typeof parsed !== 'object') {
+        console.warn(`Format cache tidak valid: ${cacheUrl}`);
+        continue;
       }
 
-      // Mendukung file JSON biasa tanpa pembungkus metadata.
-      return {
-        data: parsed,
-        meta: {},
-        savedAt: 0
-      };
-    } catch {
-      // Coba origin berikutnya jika satu alamat gagal.
+      // Format asli: { savedAt, meta, data }
+      const hasEnvelope =
+        Object.prototype.hasOwnProperty.call(parsed, 'data');
+
+      const data = hasEnvelope ? parsed.data : parsed;
+
+      const meta = hasEnvelope && parsed.meta
+        ? parsed.meta
+        : {};
+
+      const savedAt = hasEnvelope
+        ? Number(parsed.savedAt) || 0
+        : 0;
+
+      // Validasi data OSM.
+      if (
+        filename === 'osm.json' &&
+        !Array.isArray(data)
+      ) {
+        console.warn(`Data OSM bukan array: ${cacheUrl}`);
+        continue;
+      }
+
+      // Validasi data kelurahan.
+      if (
+        filename === 'kelurahan.json' &&
+        !Array.isArray(data?.features) &&
+        !Array.isArray(data)
+      ) {
+        console.warn(`Data kelurahan tidak valid: ${cacheUrl}`);
+        continue;
+      }
+
+      // Validasi data BMKG.
+      if (
+        filename.startsWith('bmkg_') &&
+        (
+          data === null ||
+          Array.isArray(data) ||
+          typeof data !== 'object'
+        )
+      ) {
+        console.warn(`Data BMKG tidak valid: ${cacheUrl}`);
+        continue;
+      }
+
+      console.log(`Cache berhasil dibaca: ${filename}`);
+
+      return { data, meta, savedAt };
+
+    } catch (error) {
+      console.warn(
+        `Gagal membaca cache ${filename}: ${error.message}`
+      );
     }
   }
+
+  console.error(`Semua sumber cache gagal untuk ${filename}`);
 
   return null;
 }
@@ -155,6 +209,10 @@ function isFresh(cache, ttl) {
     cache.savedAt > 0 &&
     Date.now() - cache.savedAt < ttl;
 }
+
+// =====================================================
+// OPENSTREETMAP
+// =====================================================
 
 function slimElements(elements) {
   return elements.map(e => ({
@@ -184,9 +242,12 @@ async function queryOverpass(query) {
       body: 'data=' + encodeURIComponent(query)
     }, 8000);
 
-    if (!res.ok) throw new Error(`Overpass HTTP ${res.status}`);
+    if (!res.ok) {
+      throw new Error(`Overpass HTTP ${res.status}`);
+    }
 
     const data = await res.json();
+
     if (!Array.isArray(data.elements)) {
       throw new Error('Data Overpass tidak valid');
     }
@@ -197,11 +258,15 @@ async function queryOverpass(query) {
   return Promise.any(attempts);
 }
 
-// BIG: batas administrasi kelurahan.
+// =====================================================
+// BIG: BATAS ADMINISTRASI KELURAHAN
+// =====================================================
+
 async function getKelurahan(event, refresh) {
   const cached = await readCache(event, 'kelurahan.json');
 
-  if (!refresh && isFresh(cached, CACHE_TTL)) {
+  // Gunakan cache jika tersedia dan belum diminta refresh.
+  if (!refresh && cached) {
     return response(200, {
       ok: true,
       source: 'static-cache',
@@ -219,7 +284,9 @@ async function getKelurahan(event, refresh) {
       }
     }, 8000);
 
-    if (!res.ok) throw new Error(`BIG HTTP ${res.status}`);
+    if (!res.ok) {
+      throw new Error(`BIG HTTP ${res.status}`);
+    }
 
     const data = await res.json();
 
@@ -237,6 +304,7 @@ async function getKelurahan(event, refresh) {
       warning: null,
       data
     });
+
   } catch (error) {
     if (cached) {
       return response(200, {
@@ -247,17 +315,20 @@ async function getKelurahan(event, refresh) {
         data: cached.data
       });
     }
+
     throw error;
   }
 }
 
-// OpenStreetMap: sungai dan fasilitas umum.
+// =====================================================
+// OPENSTREETMAP: SUNGAI DAN FASILITAS UMUM
+// =====================================================
+
 async function getOSM(event, refresh) {
   const cached = await readCache(event, 'osm.json');
 
-  // Gunakan cache statis sebagai sumber utama agar peta tetap tampil
-  // meskipun server Overpass membatasi atau menolak permintaan Netlify.
-  // Parameter ?refresh=1 dapat dipakai untuk mencoba mengambil data live.
+  // Cache menjadi sumber utama.
+  // Overpass hanya digunakan ketika diminta refresh.
   if (cached && !refresh) {
     return response(200, {
       ok: true,
@@ -305,7 +376,9 @@ async function getOSM(event, refresh) {
       warning: null,
       data
     });
+
   } catch (error) {
+    // Jika Overpass gagal, tetap gunakan cache.
     if (cached) {
       return response(200, {
         ok: true,
@@ -315,11 +388,19 @@ async function getOSM(event, refresh) {
         data: cached.data
       });
     }
-    throw error;
+
+    return response(502, {
+      ok: false,
+      error: `Data OSM tidak tersedia. Cache gagal dibaca dan Overpass gagal: ${error.message}`,
+      cacheAvailable: false
+    });
   }
 }
 
-// BMKG: prakiraan cuaca berdasarkan ADM4.
+// =====================================================
+// BMKG: PRAKIRAAN CUACA
+// =====================================================
+
 async function getBMKG(event, url) {
   const adm4 = (url.searchParams.get('adm4') || '')
     .replace(/[^0-9.]/g, '');
@@ -350,24 +431,31 @@ async function getBMKG(event, url) {
       }
     }, 8000);
 
-    if (!res.ok) throw new Error(`BMKG HTTP ${res.status}`);
+    if (!res.ok) {
+      throw new Error(`BMKG HTTP ${res.status}`);
+    }
 
     const data = await res.json();
 
     return response(200, data, {
       'X-Data-Source': 'live'
     });
+
   } catch (error) {
     if (cached) {
       return response(200, cached.data, {
         'X-Data-Source': 'stale-cache'
       });
     }
+
     throw error;
   }
 }
 
-// Proxy layanan BNPB inaRISK.
+// =====================================================
+// PROXY BNPB INARISK
+// =====================================================
+
 async function getInarisk(url) {
   const match = url.pathname.match(
     /^\/api\/inarisk\/(banjir|longsor)(\/.*)?$/
@@ -411,6 +499,7 @@ async function getInarisk(url) {
         isBase64Encoded: true,
         body: buffer.toString('base64')
       };
+
     } catch (error) {
       lastError = error;
     }
@@ -421,7 +510,10 @@ async function getInarisk(url) {
   });
 }
 
-// Netlify Function entry point.
+// =====================================================
+// NETLIFY FUNCTION ENTRY POINT
+// =====================================================
+
 export const handler = async (event) => {
   if (event.httpMethod === 'OPTIONS') {
     return {
@@ -438,7 +530,6 @@ export const handler = async (event) => {
   try {
     const original = new URL(event.rawUrl);
 
-    // Mendukung URL asli dan URL rewrite Netlify.
     const rawPath = event.path || original.pathname;
 
     const path = rawPath.replace(
@@ -488,6 +579,8 @@ export const handler = async (event) => {
     });
 
   } catch (error) {
+    console.error('Netlify API error:', error);
+
     return response(502, {
       ok: false,
       error: error.message || 'Kesalahan server'
