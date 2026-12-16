@@ -71,36 +71,83 @@ async function fetchTimeout(url, options = {}, ms = 8000) {
 
 // Membaca file cache statis dari repository.
 async function readCache(event, filename) {
+  // Netlify menyediakan URL situs melalui environment variable.
+  // rawUrl dan header host dipakai sebagai fallback.
+  const origins = [
+    process.env.URL,
+    process.env.DEPLOY_PRIME_URL
+  ];
+
   try {
-    const origin = new URL(event.rawUrl).origin;
-    const res = await fetchTimeout(
-      `${origin}/cache/${encodeURIComponent(filename)}`,
-      {},
-      5000
-    );
-
-    if (!res.ok) return null;
-
-    const parsed = await res.json();
-
-    // Format cache asli TEPIAN:
-    // { savedAt, meta, data }
-    if (parsed.data !== undefined) {
-      return {
-        data: parsed.data,
-        meta: parsed.meta || {},
-        savedAt: parsed.savedAt || 0
-      };
+    if (event.rawUrl) {
+      origins.push(new URL(event.rawUrl).origin);
     }
+  } catch {}
 
-    return {
-      data: parsed,
-      meta: {},
-      savedAt: 0
-    };
-  } catch {
-    return null;
+  const requestHeaders = event.headers || {};
+  const forwardedHost =
+    requestHeaders['x-forwarded-host'] ||
+    requestHeaders['X-Forwarded-Host'];
+
+  const host = forwardedHost ||
+    requestHeaders.host ||
+    requestHeaders.Host;
+
+  const protocol =
+    requestHeaders['x-forwarded-proto'] ||
+    requestHeaders['X-Forwarded-Proto'] ||
+    'https';
+
+  if (host) origins.push(`${protocol}://${host}`);
+
+  const uniqueOrigins = [...new Set(
+    origins
+      .filter(Boolean)
+      .map(value => String(value).replace(/\/$/, ''))
+  )];
+
+  for (const origin of uniqueOrigins) {
+    try {
+      const cacheUrl =
+        `${origin}/cache/${encodeURIComponent(filename)}`;
+
+      const res = await fetchTimeout(cacheUrl, {
+        headers: {
+          'Accept': 'application/json',
+          'Cache-Control': 'no-cache'
+        },
+        cache: 'no-store'
+      }, 12000);
+
+      if (!res.ok) continue;
+
+      const parsed = await res.json();
+
+      // Format cache TEPIAN: { savedAt, meta, data }
+      if (
+        parsed &&
+        typeof parsed === 'object' &&
+        Object.prototype.hasOwnProperty.call(parsed, 'data')
+      ) {
+        return {
+          data: parsed.data,
+          meta: parsed.meta || {},
+          savedAt: Number(parsed.savedAt) || 0
+        };
+      }
+
+      // Mendukung file JSON biasa tanpa pembungkus metadata.
+      return {
+        data: parsed,
+        meta: {},
+        savedAt: 0
+      };
+    } catch {
+      // Coba origin berikutnya jika satu alamat gagal.
+    }
   }
+
+  return null;
 }
 
 function isFresh(cache, ttl) {
@@ -208,7 +255,10 @@ async function getKelurahan(event, refresh) {
 async function getOSM(event, refresh) {
   const cached = await readCache(event, 'osm.json');
 
-  if (!refresh && isFresh(cached, CACHE_TTL)) {
+  // Gunakan cache statis sebagai sumber utama agar peta tetap tampil
+  // meskipun server Overpass membatasi atau menolak permintaan Netlify.
+  // Parameter ?refresh=1 dapat dipakai untuk mencoba mengambil data live.
+  if (cached && !refresh) {
     return response(200, {
       ok: true,
       source: 'static-cache',
